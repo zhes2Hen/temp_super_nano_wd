@@ -1,5 +1,9 @@
 You need to have valid train.bin and val.bin (using llama tokenizer) in data/fineweb_edu_llama.
-You can use prepare_smol_llama_data.py to make this.
 
-launch as the following:
+How to make train.bin and val.bin:
+You can use prepare_smol_llama_data.py to make them.
+You need to use llama tokenizer: https://huggingface.co/HuggingFaceTB/SmolLM2-135M
+For datasets, you can use Fineweb-edu: https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/main/sample/100BT
+
+Launch as the following:
 python train.py config/train_smollm_nc_wsd_norm1_gpt2_init.py
