@@ -1,9 +1,9 @@
-You need to have valid train.bin and val.bin (using llama tokenizer) in data/fineweb_edu_llama.
+You need to have valid train.bin and val.bin (using llama tokenizer) in data/dclm_new_llama.
 
 How to make train.bin and val.bin:
 You can use prepare_smol_llama_data.py to make them.
 You need to use llama tokenizer: https://huggingface.co/HuggingFaceTB/SmolLM2-135M
-For datasets, you can use Fineweb-edu: https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/main/sample/100BT
+For datasets, you can use DCLM: https://huggingface.co/datasets/mlfoundations/dclm-baseline-1.0/tree/main/global-shard_01_of_10/local-shard_0_of_10
 
 Launch as the following:
-python train.py config/train_smollm_nc_wsd_norm1_gpt2_init.py
+python train.py config/qwen3_style/train_qwen3_style_nc_wsd_norm1_start5000.py

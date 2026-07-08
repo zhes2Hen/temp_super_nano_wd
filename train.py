@@ -1,8 +1,8 @@
 """
-Single-GPU LLaMA-like pretraining script, kept close to nanoGPT/train.py.
+Single-GPU decoder-only pretraining script, kept close to nanoGPT/train.py.
 
 The main intentional changes from original nanoGPT are:
-- use a small LLaMA-like model instead of GPT-2 model.py;
+- use local LLaMA-like or Qwen3-style models instead of GPT-2 model.py;
 - consume train.bin sequentially as fixed-length blocks for one-pass training;
 - keep the old DDP code as comments, because this project currently targets one GPU.
 """
@@ -23,6 +23,7 @@ import torch
 # from torch.distributed import init_process_group, destroy_process_group
 
 from model_llama import LlamaConfig, LlamaForCausalLM
+from model_qwen3 import Qwen3Config, Qwen3ForCausalLM
 from optimizer import (
     attach_post_step_parameter_stats,
     build_optimizer,
@@ -33,16 +34,20 @@ from optimizer import (
 
 # -----------------------------------------------------------------------------
 # I/O
-out_dir = "out/llama_smol135_fineweb_edu_tpp20"
+out_dir = "out/llama_example"
 eval_interval = 1000
-eval_iters = 50
+eval_iters = 1000
 eval_only = False
 init_from = "scratch"  # scratch only for now
 model_name = "llama"
-model_config_path = "data/fineweb_edu_llama/smollm2_135m_config.json"
-init_method = "standard"
+# Model config can be:
+# - None: use the dataclass defaults in model_llama.py or model_qwen3.py.
+# - str: path to a JSON config file.
+# - dict: already-loaded config data, useful for compact experiment configs.
+model_config = None
+init_method = "gpt2_scaled"
 # data
-dataset = "fineweb_edu_llama"
+dataset = "fineweb_edu_new_llama"
 batch_size = 4  # micro-batch size in sequences
 block_size = 1024
 gradient_accumulation_steps = 16  # 16 * 4 * 1024 = 65,536 tokens/update
@@ -53,7 +58,7 @@ optimizer_name = "adamw"
 max_iters = 42000
 weight_decay = 0.1
 beta1 = 0.9
-beta2 = 0.98
+beta2 = 0.95
 adam_eps = 1e-8
 grad_clip = 1.0
 spectral_norm_power_iters = 8
@@ -69,8 +74,8 @@ def learning_rate_schedule(it):
     """Default WSD schedule. Config files should override this function."""
     schedule = {
         "name": "WSD",
-        "peak": 3e-4,
-        "floor": 3e-5,
+        "peak": 6e-4,
+        "floor": 6e-5,
         "warmup_steps": 1000,
         "stable_steps": 0,
         "decay_steps": max_iters - 1000,
@@ -85,16 +90,35 @@ def learning_rate_schedule(it):
     return schedule["floor"] + cosine * (schedule["peak"] - schedule["floor"])
 
 
+gamma_learning_rate_schedule = None
+
+
 def norm_control_schedule(it):
     """Default: no norm control. Config files can override this function."""
     if it == "meta":
         return {"enabled": False}
     return None
 # -----------------------------------------------------------------------------
-config_keys = [k for k, v in globals().items() if not k.startswith("_") and isinstance(v, (int, float, bool, str))]
+config_keys = [
+    k
+    for k, v in globals().items()
+    if not k.startswith("_") and (isinstance(v, (int, float, bool, str, dict, list)) or v is None)
+]
 exec(open("configurator.py").read())
-config = {k: globals()[k] for k in config_keys}
+
+if gamma_learning_rate_schedule is not None and not callable(gamma_learning_rate_schedule):
+    raise TypeError("gamma_learning_rate_schedule must be None or a callable schedule function")
+
+
+def schedule_meta(schedule):
+    if schedule is None:
+        return None
+    return schedule("meta")
+
+
+config = {k: globals()[k] for k in config_keys if k != "gamma_learning_rate_schedule"}
 config["learning_rate_schedule"] = learning_rate_schedule("meta")
+config["gamma_learning_rate_schedule"] = schedule_meta(gamma_learning_rate_schedule)
 config["norm_control_schedule"] = norm_control_schedule("meta")
 # -----------------------------------------------------------------------------
 
@@ -180,24 +204,56 @@ def get_val_batch(batch_idx):
     return make_batch(val_data, start)
 
 
+def load_model_config(config_cls):
+    if model_config is None:
+        return config_cls(), "default"
+    if isinstance(model_config, str):
+        return config_cls.from_json(model_config), model_config
+    if isinstance(model_config, dict):
+        return config_cls.from_dict(model_config), "dict"
+    raise TypeError(f"model_config must be None, str, or dict, got {type(model_config).__name__}")
+
+
+MODEL_REGISTRY = {
+    "llama": {
+        "config_cls": LlamaConfig,
+        "model_cls": LlamaForCausalLM,
+        "description": "LLaMA-like SmolLM2-135M architecture",
+    },
+    "qwen3": {
+        "config_cls": Qwen3Config,
+        "model_cls": Qwen3ForCausalLM,
+        "description": "Qwen3-style architecture",
+    },
+}
+
+
+def build_model_from_config() -> tuple[torch.nn.Module, dict, str]:
+    if model_name not in MODEL_REGISTRY:
+        supported = ", ".join(repr(name) for name in MODEL_REGISTRY)
+        raise ValueError(f"currently only model_name in {{{supported}}} is implemented")
+    if init_method not in {"standard", "gpt2_scaled"}:
+        raise ValueError("currently only init_method='standard' or 'gpt2_scaled' is implemented")
+
+    spec = MODEL_REGISTRY[model_name]
+    print(f"Initializing {spec['description']} from scratch")
+    cfg, cfg_source = load_model_config(spec["config_cls"])
+    cfg.block_size = block_size
+    cfg.gradient_checkpointing = gradient_checkpointing
+    cfg.init_method = init_method
+    assert cfg.vocab_size == meta_vocab_size, (cfg.vocab_size, meta_vocab_size)
+    built_model = spec["model_cls"](cfg)
+    built_args = {"model_name": model_name, "config": asdict(cfg)}
+    return built_model, built_args, cfg_source
+
+
 # -----------------------------------------------------------------------------
 # Model init
 iter_num = 0
 checkpoint = None
 
 if init_from == "scratch":
-    if model_name != "llama":
-        raise ValueError("currently only model_name='llama' is implemented")
-    if init_method not in {"standard", "gpt2_scaled"}:
-        raise ValueError("currently only init_method='standard' or 'gpt2_scaled' is implemented")
-    print("Initializing LLaMA-like SmolLM2-135M architecture from scratch")
-    model_config = LlamaConfig.from_json(model_config_path)
-    model_config.block_size = block_size
-    model_config.gradient_checkpointing = gradient_checkpointing
-    model_config.init_method = init_method
-    assert model_config.vocab_size == meta_vocab_size, (model_config.vocab_size, meta_vocab_size)
-    model = LlamaForCausalLM(model_config)
-    model_args = {"model_name": model_name, "config": asdict(model_config)}
+    model, model_args, model_config_source = build_model_from_config()
 # elif init_from == "resume":
 #     print(f"Resuming training from {out_dir}")
 #     checkpoint = torch.load(ckpt_path, map_location=device)
@@ -290,6 +346,21 @@ optimizer_group_by_param_id = {
 }
 
 
+def gamma_lr_for_iter(iter_index, matrix_lr):
+    if gamma_learning_rate_schedule is None:
+        return matrix_lr
+    return float(gamma_learning_rate_schedule(iter_index))
+
+
+def set_optimizer_learning_rates(optimizer, matrix_lr, vector_lr):
+    for param_group in optimizer.param_groups:
+        parameter_kind = param_group.get("parameter_kind", "matrix")
+        if parameter_kind == "vector":
+            param_group["lr"] = vector_lr
+        else:
+            param_group["lr"] = matrix_lr
+
+
 def spectral_norm_power_iteration(matrix):
     if matrix is None or matrix.ndim != 2:
         return None
@@ -342,7 +413,7 @@ run_meta = {
     "dataset": dataset,
     "out_dir": out_dir,
     "data_dir": data_dir,
-    "model_config_path": model_config_path,
+    "model_config_source": model_config_source,
     "tokens_per_iter": tokens_per_iter,
     "batch_size": batch_size,
     "block_size": block_size,
@@ -438,8 +509,8 @@ local_iter_num = 0
 running_mfu = -1.0
 while iter_num < max_iters:
     lr = learning_rate_schedule(iter_num)
-    for param_group in optimizer.param_groups:
-        param_group["lr"] = lr
+    gamma_lr = gamma_lr_for_iter(iter_num, lr)
+    set_optimizer_learning_rates(optimizer, lr, gamma_lr)
     prepare_optimizer_step(optimizer, iter_num)
 
     if eval_only:
@@ -487,6 +558,7 @@ while iter_num < max_iters:
             "iter": int(iter_num),
             "train_loss": float(train_loss),
             "lr": float(lr),
+            "gamma_lr": float(gamma_lr),
             "tokens": int(train_pos),
             "time_sec": float(dt),
             "mfu": float(running_mfu),
@@ -497,7 +569,8 @@ while iter_num < max_iters:
         append_step_record(step_record)
         print(
             f"iter {iter_num}: train loss {train_loss:.4f}, lr {lr:.2e}, "
-            f"time {dt * 1000:.2f}ms, mfu {running_mfu * 100:.2f}%, tokens {train_pos:,}"
+            f"gamma lr {gamma_lr:.2e}, time {dt * 1000:.2f}ms, "
+            f"mfu {running_mfu * 100:.2f}%, tokens {train_pos:,}"
         )
         if iter_num % eval_interval == 0 or iter_num == max_iters - 1:
             evaluate_and_save(iter_num)
